@@ -70,6 +70,10 @@ SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
 
 # ---- Where things live ON THE TARGET ----------------------------------------
 SBIN_PATH="/usr/local/sbin/restic-backup.sh"
+# restic-env, the by-hand wrapper. bin, not sbin: you run it as yourself and it
+# raises itself through sudo, and sbin is not on every distribution's user PATH.
+# Installed with CONFIG_DIR below written into it. "" = don't deploy it.
+WRAPPER_PATH="/usr/local/bin/restic-env"
 CONFIG_DIR="/root/.config/restic"
 CRON_PATH="/etc/cron.d/restic-backup"
 

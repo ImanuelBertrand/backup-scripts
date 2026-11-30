@@ -10,7 +10,8 @@ set -euo pipefail
 # within the hour. Updates come from here instead -- from a machine a human is
 # sitting at, with a diff shown before anything is written.
 #
-# What it deploys:   restic-backup.sh, excludes, and (per host, with that host's
+# What it deploys:   restic-backup.sh, excludes, the restic-env wrapper for
+#                    running restic by hand, and (per host, with that host's
 #                    own minute) the /etc/cron.d entry.
 #                    `excludes` is the FLEET-WIDE base and is overwritten in
 #                    place, so a hand-edit on a target is reverted by the next
@@ -145,10 +146,10 @@ if [[ ! -f "$CONF" ]]; then
 fi
 declare -A CRON_MINUTE=()
 # Scalar, because exactly one machine can be the one this is running on.
-# SBIN_PATH, CONFIG_DIR and CRON_PATH are one value each, so a second local host
-# would write those same three files over the first -- cron minute included --
-# on the same machine, and every pass would report success. A name that cannot
-# hold two is the check.
+# SBIN_PATH, WRAPPER_PATH, CONFIG_DIR and CRON_PATH are one value each, so a
+# second local host would write those same four files over the first -- cron
+# minute included -- on the same machine, and every pass would report success.
+# A name that cannot hold two is the check.
 LOCAL_HOST=""
 SSH_USER="root"
 SUDO="sudo -n"
@@ -161,6 +162,7 @@ SUDO="sudo -n"
 if [[ -t 0 ]]; then LOCAL_SUDO="sudo"; else LOCAL_SUDO="sudo -n"; fi
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
 SBIN_PATH="/usr/local/sbin/restic-backup.sh"
+WRAPPER_PATH="/usr/local/bin/restic-env"
 CONFIG_DIR="/root/.config/restic"
 CRON_PATH="/etc/cron.d/restic-backup"
 # shellcheck disable=SC1090
@@ -176,8 +178,9 @@ declare -p HOSTS &>/dev/null || { echo "FATAL: HOSTS not set in $CONF" >&2; exit
 if [[ "$(declare -p LOCAL_HOST 2>/dev/null)" == declare\ -[aA]* ]]; then
   echo "FATAL: LOCAL_HOST in $CONF is set as an array." >&2
   echo "  Only one host can be the machine this is running on -- SBIN_PATH," >&2
-  echo "  CONFIG_DIR and CRON_PATH are one value each, so a second would write" >&2
-  echo "  the same three files over the first. Name one, without parentheses:" >&2
+  echo "  WRAPPER_PATH, CONFIG_DIR and CRON_PATH are one value each, so a second" >&2
+  echo "  would write the same four files over the first. Name one, without" >&2
+  echo "  parentheses:" >&2
   echo >&2
   echo "      LOCAL_HOST=\"${HOSTS[0]}\"" >&2
   exit 1
@@ -196,6 +199,24 @@ if [[ -n "$LOCAL_HOST" ]]; then
     echo "FATAL: LOCAL_HOST '$LOCAL_HOST' in $CONF is not in HOSTS." >&2
     echo "  Nothing is marked local, and the host it named keeps going over ssh." >&2
     exit 1; }
+fi
+
+# Every target path is written on the host and, for CONFIG_DIR, also into the
+# cron entry and the restic-env wrapper. A relative one resolves against
+# whatever directory each of those happens to run in -- cron's and an admin's
+# shell differ -- so the backup job and the wrapper could load different
+# configs. And the wrapper is pushed last, outside the chain that guards the
+# backup files: a WRAPPER_PATH equal to one of them would overwrite it on every
+# run.
+for var in SBIN_PATH CONFIG_DIR CRON_PATH ${WRAPPER_PATH:+WRAPPER_PATH}; do
+  [[ "${!var}" == /* ]] || { echo "FATAL: $var in $CONF must be an absolute path (got '${!var}')" >&2; exit 1; }
+done
+if [[ -n "$WRAPPER_PATH" ]]; then
+  for var in SBIN_PATH CRON_PATH; do
+    [[ "$WRAPPER_PATH" != "${!var}" ]] || { echo "FATAL: WRAPPER_PATH and $var in $CONF are the same file" >&2; exit 1; }
+  done
+  [[ "$WRAPPER_PATH" != "$CONFIG_DIR/excludes" ]] \
+    || { echo "FATAL: WRAPPER_PATH in $CONF is CONFIG_DIR/excludes" >&2; exit 1; }
 fi
 
 if (( ${#ONLY_HOSTS[@]} )); then
@@ -383,6 +404,32 @@ render_cron() {
   ' "$SRC_DIR/restic-backup.cron"
 }
 
+# The wrapper as THIS fleet installs it: its DEFAULT_CONFIG_DIR line set to
+# CONFIG_DIR, so `restic-env` on a host loads the config restic-backup.sh does
+# there even when deploy.conf moved it, without anyone having to say where --
+# the alternative is every admin exporting RESTIC_CONFIG_DIR on every host, and
+# the one who forgets getting /root/.config/restic, or an old config left
+# there. printf %q, not
+# awk -v: the value lands in a file bash will parse as root, so it is quoted by
+# the shell that will read it, and awk -v would eat any backslash first.
+# Fails if the line is gone, rather than shipping a wrapper that silently falls
+# back to /root/.config/restic.
+render_wrapper() {
+  local line found=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if (( ! found )) && [[ "$line" == 'DEFAULT_CONFIG_DIR=""' ]]; then
+      # LC_ALL=C: %q quotes non-ASCII bytes as $'\303\251' in C and leaves them
+      # bare in a UTF-8 locale. Same value to bash either way, but a different
+      # file -- so operators in different locales would each see the wrapper
+      # as changed and re-push it on every run.
+      LC_ALL=C printf 'DEFAULT_CONFIG_DIR=%q\n' "$CONFIG_DIR"; found=1
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "$SRC_DIR/restic-env"
+  (( found ))
+}
+
 # ---- check mode: report only ----
 if (( CHECK_ONLY )); then
   rc=0
@@ -436,7 +483,7 @@ git_preflight() {
   local up remote behind
   git -C "$SRC_DIR" rev-parse --git-dir >/dev/null 2>&1 || return 0
 
-  git -C "$SRC_DIR" diff --quiet HEAD -- restic-backup.sh excludes restic-backup.cron 2>/dev/null \
+  git -C "$SRC_DIR" diff --quiet HEAD -- restic-backup.sh restic-env excludes restic-backup.cron 2>/dev/null \
     || echo "NOTE: deploying uncommitted local changes."
 
   up="$(git -C "$SRC_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null)" || return 0
@@ -491,8 +538,22 @@ pending=0; unreachable=(); CURRENT_HOST=""
 ERRTMP="$(mktemp)"
 # The four hand-written cleanup loops this replaces all missed the "Not a
 # terminal; re-run with --yes" exit, and any abort from set -e or Ctrl-C.
-cleanup_tmp() { rm -f "$ERRTMP" ${CRONTMP[@]+"${CRONTMP[@]}"}; }
+WRAPTMP=""
+cleanup_tmp() { rm -f "$ERRTMP" ${WRAPTMP:+"$WRAPTMP"} ${CRONTMP[@]+"${CRONTMP[@]}"}; }
 trap cleanup_tmp EXIT
+
+# WRAPPER_PATH="" in deploy.conf opts out of the wrapper: never planned, never
+# pushed, and an existing copy on a host is left alone.
+local_wr=""
+if [[ -n "$WRAPPER_PATH" ]]; then
+  [[ -f "$SRC_DIR/restic-env" ]] \
+    || { echo "FATAL: $SRC_DIR/restic-env is missing (or set WRAPPER_PATH=\"\" in $CONF)" >&2; exit 1; }
+  WRAPTMP="$(mktemp)"
+  render_wrapper > "$WRAPTMP" \
+    || { echo "FATAL: restic-env has no 'DEFAULT_CONFIG_DIR=\"\"' line for deploy to fill in" >&2; exit 1; }
+  bash -n "$WRAPTMP" || { echo "FATAL: restic-env has syntax errors (as rendered for CONFIG_DIR=$CONFIG_DIR)" >&2; exit 1; }
+  local_wr="$(sha_of "$WRAPTMP")"
+fi
 # An interrupt between two pushes leaves a host half-deployed, and nothing
 # records which one. Say so rather than leaving it to be discovered.
 trap 'if [[ -n "$CURRENT_HOST" ]]; then
@@ -519,7 +580,7 @@ for h in "${HOSTS[@]}"; do
   # full push and only discover the truth while writing.
   remote="$(on_host "$h" "
       ${S}true || exit 111
-      ${S}sha256sum $(rq "$SBIN_PATH") $(rq "$CONFIG_DIR/excludes") $(rq "$CRON_PATH") 2>/dev/null
+      ${S}sha256sum $(rq "$SBIN_PATH") $(rq "$CONFIG_DIR/excludes") $(rq "$CRON_PATH") ${WRAPPER_PATH:+$(rq "$WRAPPER_PATH")} 2>/dev/null
 $(prereq_probe "$S")
       true" </dev/null 2>"$ERRTMP")" || {
     unreachable+=("$h"); PLAN[$h]="unreachable"
@@ -540,6 +601,10 @@ $(prereq_probe "$S")
   acts=""
   [[ "$r_sh" == "$local_sh" ]] && (( ! FORCE )) || acts+=" script"
   [[ "$r_ex" == "$local_ex" ]] && (( ! FORCE )) || acts+=" excludes"
+  if [[ -n "$WRAPPER_PATH" ]]; then
+    r_wr=$(remote_sha "$remote" "$WRAPPER_PATH")
+    [[ "$r_wr" == "$local_wr" ]] && (( ! FORCE )) || acts+=" wrapper"
+  fi
   if [[ -n "${CRON_MINUTE[$h]:-}" ]]; then
     tmp="$(mktemp)"; render_cron "${CRON_MINUTE[$h]}" > "$tmp"; CRONTMP[$h]="$tmp"
     [[ "$r_cr" == "$(sha_of "$tmp")" ]] && (( ! FORCE )) || acts+=" cron"
@@ -671,6 +736,8 @@ show_diffs() {
     [[ -n "${PLAN[$h]}" && "${PLAN[$h]}" != unreachable ]] || continue
     [[ "${PLAN[$h]}" == *script*   ]] && diff_one "$h" "$SBIN_PATH" "$SRC_DIR/restic-backup.sh"
     [[ "${PLAN[$h]}" == *excludes* ]] && diff_one "$h" "$CONFIG_DIR/excludes" "$SRC_DIR/excludes"
+    [[ "${PLAN[$h]}" == *wrapper*  ]] && diff_one "$h" "$WRAPPER_PATH" "$WRAPTMP" \
+                                                  "checkout:restic-env (CONFIG_DIR $CONFIG_DIR)"
     [[ "${PLAN[$h]}" == *cron*     ]] && diff_one "$h" "$CRON_PATH" "${CRONTMP[$h]}" \
                                                   "checkout:restic-backup.cron (minute ${CRON_MINUTE[$h]:-?})"
   done
@@ -764,6 +831,13 @@ for h in "${HOSTS[@]}"; do
     push "${CRONTMP[$h]}" "$CRON_PATH" 644 \
       || { ok=0; echo "  FAILED to push $CRON_PATH -- this host has no schedule"; }
   fi
+  # Outside the ok chain on purpose: the wrapper is for a human at a prompt, and
+  # nothing the cron job needs depends on it -- a failed push of it must not
+  # cost a host its schedule.
+  if [[ "${PLAN[$h]}" == *wrapper* ]]; then
+    push "$WRAPTMP" "$WRAPPER_PATH" 755 \
+      || { rc=1; echo "  FAILED to push $WRAPPER_PATH (backups unaffected)"; }
+  fi
   if (( ok )); then
     on_host "$h" \
         "$(sudo_for "$h")env RESTIC_CONFIG_DIR=$(rq "$CONFIG_DIR") $(rq "$SBIN_PATH") --status" </dev/null \
@@ -771,10 +845,10 @@ for h in "${HOSTS[@]}"; do
   else
     rc=1
     if [[ "${PLAN[$h]}" == *cron* ]]; then
-      echo "  Skipped the remaining steps, INCLUDING the cron entry -- deliberately:"
+      echo "  Skipped the remaining backup steps, INCLUDING the cron entry -- deliberately:"
       echo "  a schedule without a working script is a host that silently never backs up."
     else
-      echo "  Skipped the remaining steps for this host."
+      echo "  Skipped the remaining backup steps for this host."
     fi
   fi
 done

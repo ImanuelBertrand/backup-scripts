@@ -1,0 +1,195 @@
+#!/bin/bash -p
+set -euo pipefail
+# -p: privileged mode. The second half of this script is root, and bash acts on
+# its environment before the first line here runs: it sources $BASH_ENV and
+# imports exported functions, which outrank any PATH -- a caller's exported
+# `stat` would answer the trust check below. sudo strips both even under -E,
+# `su` without - does not; -p makes bash ignore them (and SHELLOPTS, CDPATH,
+# GLOBIGNORE) whoever starts it.
+
+# ============================================================================
+# restic-env -- run restic against this host's repository, by hand.
+#
+#     restic-env snapshots
+#     restic-env restore latest --target /mnt/restore --include /etc/nginx
+#     restic-env mount /mnt/browse
+#     restic-env --shell              # a root shell with the repo env loaded
+#
+# This replaces the incantation
+#     set -a; . /root/.config/restic/config; set +a; restic ...
+# and loads the same config restic-backup.sh does, from the same place.
+#
+# ALWAYS RUNS AS ROOT. Run it as yourself and it re-runs itself as
+# `sudo -u root -- /usr/local/bin/restic-env __REEXEC [--config-dir DIR] ARGS`.
+# A sudoers rule naming /usr/local/bin/restic-env with NO arguments matches
+# that; one that lists arguments only does if it spells out __REEXEC too. Staying unprivileged whenever the config
+# happened to be readable gave a restic whose $HOME -- and so its
+# RESTIC_PASSWORD_FILE, its cache and the ownership of anything it restored --
+# depended on who typed the command. Granting it is granting root: --shell and
+# `restore --target /` both are.
+#
+# WHICH CONFIG, first match wins:
+#   --config-dir DIR          given as the first argument
+#   $RESTIC_CONFIG_DIR        as the user who started it; carried across sudo
+#                             as --config-dir, since sudo's env_reset drops it.
+#                             Announced on stderr: an export left over from
+#                             some other restic setup must not quietly win
+#                             over this host's own config.
+#   DEFAULT_CONFIG_DIR        written below by deploy.sh: that host's CONFIG_DIR
+#   ~root/.config/restic      restic-backup.sh's own default
+#
+# Of the config, only the variables it EXPORTS reach restic (the RESTIC_* ones,
+# in config.sample). The ntfy token and the healthchecks URL are plain variables
+# there and stay in this process; that is why this is not `set -a`.
+#
+# Of the caller's environment, restic sees only HOME and PATH (both set here),
+# TERM, TZ, USER/LOGNAME and the locale. Everything else is dropped before the
+# config is read -- RESTIC_CONFIG_DIR only ever chooses the config, above. The
+# cron job runs with about as little; a host that needs more (a proxy, say)
+# sets it in the config, where the cron job sees it too.
+# ============================================================================
+
+# Replaced by deploy.sh with the host's CONFIG_DIR. Leave it as one line of
+# exactly this shape: deploy.sh finds it by matching the whole line.
+DEFAULT_CONFIG_DIR=""
+
+# Before anything else runs, as in restic-backup.sh: from the second half of
+# this script on we are root, and a caller's PATH can reach root -- `sudo -E`,
+# `su` without `-`, a sudo with no secure_path -- so it must not choose the
+# getent, stat or readlink the trust checks below rely on. sudo itself is in
+# /usr/bin. The config may extend this PATH, as it may for the cron job.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+
+die() { printf 'restic-env: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+usage: restic-env [--config-dir DIR] <restic arguments...>
+       restic-env [--config-dir DIR] --shell
+
+  restic-env snapshots
+  restic-env restore latest --target /mnt/restore --include /etc/nginx
+  restic-env mount /mnt/browse
+  restic-env --shell              # a root shell with the repo env loaded
+
+-h/--help show this text. For restic's own help: restic-env help
+EOF
+}
+
+# ---- wrapper options: only ever in front of restic's arguments ----
+# __REEXEC is not for people: it marks the copy started through sudo below, so
+# that a sudo which did not make us root ends here instead of asking again.
+reexec=0
+config_dir_arg=""
+while (( $# )); do
+  case "$1" in
+    __REEXEC)     reexec=1; shift ;;
+    --config-dir) (( $# >= 2 )) && [[ -n "$2" ]] || die "--config-dir needs a directory"
+                  config_dir_arg="$2"; shift 2 ;;
+    --config-dir=*) config_dir_arg="${1#*=}"
+                  [[ -n "$config_dir_arg" ]] || die "--config-dir needs a directory"
+                  shift ;;
+    *) break ;;
+  esac
+done
+
+case "${1:-}" in
+  "")           usage >&2; exit 2 ;;
+  -h|--help)    usage; exit 0 ;;
+esac
+
+if (( EUID != 0 )); then
+  (( reexec )) && die "sudo did not run this as root (EUID $EUID)"
+  if [[ -z "$config_dir_arg" && -n "${RESTIC_CONFIG_DIR:-}" ]]; then
+    config_dir_arg="$RESTIC_CONFIG_DIR"
+    printf 'restic-env: using config in %s (from $RESTIC_CONFIG_DIR)\n' "$config_dir_arg" >&2
+  fi
+  # Arguments only, no environment: what this sends through sudo is exactly a
+  # command line, which sudoers can match and sudo's env policy has no say in.
+  exec sudo -u root -- "$SELF" __REEXEC \
+    ${config_dir_arg:+--config-dir "$config_dir_arg"} "$@"
+fi
+
+# ---- from here on: root ----
+
+# HOME and the shell from the password database, not the environment. Under
+# sudo the caller's HOME survives on some distributions, and the config itself
+# says RESTIC_PASSWORD_FILE="$HOME/.config/restic/encryption-pw" -- that would
+# point root at the wrong file, and restic's cache would land, root-owned, in
+# the caller's home.
+pw_entry="$(getent passwd "$EUID" || true)"
+pw_home="$(cut -d: -f6 <<<"$pw_entry")"
+pw_shell="$(cut -d: -f7 <<<"$pw_entry")"
+[[ -n "$pw_home" ]] && export HOME="$pw_home"
+
+if [[ -z "$config_dir_arg" && -n "${RESTIC_CONFIG_DIR:-}" ]]; then
+  printf 'restic-env: using config in %s (from $RESTIC_CONFIG_DIR)\n' "$RESTIC_CONFIG_DIR" >&2
+fi
+CONFIG_DIR="${config_dir_arg:-${RESTIC_CONFIG_DIR:-${DEFAULT_CONFIG_DIR:-$HOME/.config/restic}}}"
+CONFIG="$CONFIG_DIR/config"
+
+# An allowlist, not a list of known-bad names. Whenever root starts this
+# directly (`sudo -E`, `su` without -) the caller's whole environment arrives,
+# and anything left in it reaches restic beside the config's settings:
+# RESTIC_PASSWORD_COMMAND makes restic refuse the config's password file, a
+# proxy variable hands it the REST credentials (plain http inside the tunnel),
+# AWS_*/B2_*/... pick other credentials, XDG_CACHE_HOME moves root's cache.
+# It also has to happen BEFORE `source`: assigning to a name that is already
+# exported keeps it exported, so a caller's NTFY_TOKEN would otherwise turn the
+# config's plain NTFY_TOKEN into one restic and --shell can see.
+while IFS= read -r v; do
+  case "$v" in
+    HOME|PATH|TERM|TZ|USER|LOGNAME|LANG|LANGUAGE|LC_*) ;;
+    *) unset "$v" 2>/dev/null || export -n "$v" 2>/dev/null || true ;;
+  esac
+done < <(compgen -e)
+# restic-backup.sh reads the same variable; keep them agreeing for anything the
+# config or restic starts.
+export RESTIC_CONFIG_DIR="$CONFIG_DIR"
+
+[[ -f "$CONFIG" ]] || die "no config at $CONFIG (pass --config-dir if it lives elsewhere)"
+
+# The same trust rule restic-backup.sh applies before sourcing: the file and
+# every directory above it owned by root or by us, and not group/world-writable.
+# Sourcing it runs it as root, so anyone who can write it owns this host.
+path_is_trusted() {
+  local p="$1" owner mode
+  owner=$(stat -Lc %u "$p" 2>/dev/null) || return 1
+  mode=$(stat -Lc %a "$p" 2>/dev/null)  || return 1
+  (( owner == 0 || owner == EUID )) || return 1
+  if [[ -d "$p" ]] && (( 8#$mode & 01000 )); then return 0; fi
+  (( 8#$mode & 0022 )) && return 1
+  return 0
+}
+path_is_trusted "$CONFIG" \
+  || die "$CONFIG must be owned by root and not group/world-writable"
+d="$(dirname "$(readlink -f "$CONFIG")")"
+while :; do
+  path_is_trusted "$d" || die "$CONFIG sits under a directory others can write ($d)"
+  [[ "$d" == / ]] && break
+  d="$(dirname "$d")"
+done
+
+bash -n "$CONFIG" 2>/dev/null || die "$CONFIG is not valid bash"
+
+# shellcheck disable=SC1090
+source "$CONFIG"
+
+# Either names the repository for restic; restic-backup.sh accepts both.
+[[ -n "${RESTIC_REPOSITORY:-}${RESTIC_REPOSITORY_FILE:-}" ]] \
+  || die "neither RESTIC_REPOSITORY nor RESTIC_REPOSITORY_FILE is set in $CONFIG"
+
+if [[ "$1" == --shell ]]; then
+  (( $# == 1 )) || die "--shell takes no arguments (got: ${*:2})"
+  printf 'restic-env: %s  (exit to leave)\n' \
+    "${RESTIC_REPOSITORY:-repository in $RESTIC_REPOSITORY_FILE}" >&2
+  # A hardened root account with nologin as its shell still gets a shell here:
+  # asking for one is the point of --shell.
+  case "${pw_shell##*/}" in ""|nologin|false) pw_shell=/bin/bash ;; esac
+  exec "$pw_shell" -i
+fi
+
+command -v restic >/dev/null || die "restic not found in PATH ($PATH)"
+exec restic "$@"

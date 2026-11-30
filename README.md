@@ -38,6 +38,7 @@ backup**, not the reason for the skip.
 | `excludes` | client, → `~/.config/restic/excludes` | Fleet-wide exclude patterns. No secrets; committed. **Overwritten by every deploy** — never hand-edit on a host. |
 | `excludes.local.sample` | client, → `~/.config/restic/excludes.local` | **Optional**, per host, hand-managed. Read *after* `excludes`, so it adds patterns or takes one back with `!`. |
 | `pre-backup` | client, → `~/.config/restic/pre-backup` | **Optional** hook for what the config can't express. Omit if unneeded. |
+| `restic-env` | client, `/usr/local/bin/` | Runs `restic` by hand, as root, with this host's config loaded. Deployed with that host's `CONFIG_DIR` filled in. |
 | `restic-backup.cron` | client, → `/etc/cron.d/restic-backup` | Hourly invocation. The **script** decides when to actually run. |
 | `deploy.sh` | admin machine (stays in the repo) | Pushes the files above to every host. Clients never pull. |
 | `deploy.conf.sample` | admin machine, → `~/.config/restic/deploy.conf` | Your host list, paths, and per-host cron minute. Lives outside the checkout. |
@@ -188,6 +189,7 @@ as **root**, so the config lives in `/root/.config/restic/`.
 
 ```bash
 install -m 755 restic-backup.sh /usr/local/sbin/restic-backup.sh
+install -m 755 restic-env       /usr/local/bin/restic-env
 
 install -d -m 700 /root/.config/restic
 install -m 644 excludes /root/.config/restic/excludes
@@ -311,9 +313,18 @@ WG_INTERFACE="wg0"                           # "" to never touch the tunnel
 ### 3.4 Initialise the repository (once per client)
 
 ```bash
-set -a; . /root/.config/restic/config; set +a
-restic init
+restic-env init
 ```
+
+`restic-env` runs `restic` as root with the variables `config` exports
+(repository, REST credentials, encryption password file). Of your own
+environment it keeps only `TERM`, `TZ`, `USER`/`LOGNAME` and the locale; a host
+that needs more (a proxy) sets it in `config`. The one exception: an exported
+`RESTIC_CONFIG_DIR` picks the config, and says so on stderr. Run it as yourself, not as `sudo
+restic-env`: it re-runs itself through sudo, and on Fedora/RHEL sudo's
+`secure_path` does not include `/usr/local/bin`. Every
+`restic …` command in this README that runs on a client means `restic-env …`.
+For restic's own help, `restic-env help`; `--help` is the wrapper's.
 
 Expect `created restic repository … at rest:http://10.0.0.2:8000/srv01/`. A
 `401` here means `RESTIC_REST_USERNAME` doesn't match the URL path segment.
@@ -329,7 +340,7 @@ what a first run by hand otherwise trips over (§4). Success is **silent by
 design** — no ntfy on success. You should see `Backup complete.` and a new snapshot:
 
 ```bash
-restic snapshots
+restic-env snapshots
 ```
 
 ---
@@ -623,7 +634,7 @@ Do this once per database, and after any change. A dump you have never restored
 is a hypothesis:
 
 ```bash
-restic dump latest /root/.config/restic/db-dumps/mariadb-all.sql | head -50
+restic-env dump latest /root/.config/restic/db-dumps/mariadb-all.sql | head -50
 ```
 
 ---
@@ -709,14 +720,26 @@ file copy is fine), or use `restic copy` to a second repo.
 ## 7. Restore
 
 ```bash
-set -a; . /root/.config/restic/config; set +a
-
-restic snapshots                                  # find the one you want
-restic restore latest --target /mnt/restore       # everything
-restic restore <id> --target /mnt/restore --include /etc/nginx    # one path
-restic dump <id> /path/to/file.txt > file.txt     # a single file to stdout
-restic mount /mnt/browse                          # browse snapshots as a filesystem
+restic-env snapshots                                  # find the one you want
+restic-env restore latest --target /mnt/restore       # everything
+restic-env restore <id> --target /mnt/restore --include /etc/nginx    # one path
+restic-env dump <id> /path/to/file.txt > file.txt     # a single file to stdout
+restic-env mount /mnt/browse                          # browse snapshots as a filesystem
+restic-env --shell                                    # root shell with the repo env, for a session of commands
 ```
+
+**Which config.** `deploy.sh` writes the host's `CONFIG_DIR` into the copy of
+`restic-env` it installs, so a moved config directory needs nothing extra. To
+point it elsewhere for one command: `restic-env --config-dir DIR …` (an exported
+`RESTIC_CONFIG_DIR` works too; the wrapper carries it across sudo as that
+option). A copy installed by hand from the checkout falls back to
+`/root/.config/restic`.
+
+**It is root.** The command it runs through sudo is
+`/usr/local/bin/restic-env __REEXEC [--config-dir DIR] <your arguments>`, so a
+sudoers rule naming `/usr/local/bin/restic-env` should list **no** arguments;
+one that does matches only if it spells out `__REEXEC` too. Granting it grants root: `--shell` is a root shell, and
+`restore --target /` writes anywhere.
 
 Restoring a database means restoring its dump from `db-dumps/` and feeding it
 back in (`mariadb < dump.sql`, `psql -f dump.sql`), **not** copying
@@ -811,8 +834,9 @@ $EDITOR ~/.config/restic/deploy.conf
 ./deploy.sh --host srv01    # one host (repeatable)
 ```
 
-It deploys `restic-backup.sh`, `excludes`, and the cron entry — rendering the
-latter with **that host's own minute** from `CRON_MINUTE`, which is the easiest
+It deploys `restic-backup.sh`, `excludes`, the `restic-env` wrapper (with that
+host's `CONFIG_DIR` filled in; `WRAPPER_PATH=""` in `deploy.conf` skips it), and
+the cron entry — rendering the latter with **that host's own minute** from `CRON_MINUTE`, which is the easiest
 way to keep the fleet staggered. It never touches `config`, `encryption-pw`,
 `pre-backup`, or `excludes.local`: those are per-host and hand-managed, and two
 of them are secrets.
